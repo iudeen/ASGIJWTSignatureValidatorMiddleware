@@ -1,3 +1,6 @@
+import json
+from typing import Any
+
 import httpx
 import pytest
 from starlette.requests import Request
@@ -142,3 +145,59 @@ async def test_unprotected_request_large() -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         body = await generate_large_data()
         await client.post("/", json=body, headers={"content-type": "application/json"})
+
+
+async def _receive_through_middleware(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run the middleware over raw ASGI messages and return what the app receives."""
+    received: list[dict[str, Any]] = []
+    pending = iter(messages)
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        received.append(dict(await receive()))
+
+    async def receive() -> dict[str, Any]:
+        return next(pending)
+
+    async def send(message: Any) -> None:
+        pass
+
+    middleware = EncodedPayloadSignatureMiddleware(app, jwt_secret="hello" * 100, jwt_algorithms=["HS256"])
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/",
+        "headers": [(b"host", b"testserver"), (b"content-type", b"application/json")],
+    }
+    await middleware(scope, receive, send)
+    return received[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_optional_body_keys_omitted(chunked: bool) -> None:
+    body = {"test": "test"}
+    token = encode_payload(body, "hello" * 100, "HS256").encode()
+    messages: list[dict[str, Any]]
+    if chunked:
+        messages = [
+            {"type": "http.request", "more_body": True},
+            {"type": "http.request", "body": token[:10], "more_body": True},
+            {"type": "http.request", "body": token[10:]},
+        ]
+    else:
+        messages = [{"type": "http.request", "body": token}]
+
+    message = await _receive_through_middleware(messages)
+
+    assert json.loads(message["body"]) == body
+    assert message["more_body"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_disconnect_is_forwarded(partial: bool) -> None:
+    messages: list[dict[str, Any]] = [{"type": "http.disconnect"}]
+    if partial:
+        messages.insert(0, {"type": "http.request", "body": b"abc", "more_body": True})
+
+    assert await _receive_through_middleware(messages) == {"type": "http.disconnect"}

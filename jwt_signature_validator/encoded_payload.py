@@ -87,12 +87,15 @@ class EncodedPayloadSignatureMiddleware:
 
         async def verify_signature():
             try:
-                receive_ = await receive()
                 signature = bytearray()
-                signature.extend(receive_.get("body"))
-                while receive_["more_body"]:
+                more_body = True
+                while more_body:
                     receive_ = await receive()
-                    signature.extend(receive_["body"])
+                    if receive_["type"] == "http.disconnect":
+                        return receive_
+                    # "body" and "more_body" are optional in the ASGI spec
+                    signature.extend(receive_.get("body", b""))
+                    more_body = receive_.get("more_body", False)
 
                 signature = bytes(signature).decode()
                 decoded_signature = await decode_jwt(signature)
