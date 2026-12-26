@@ -9,7 +9,7 @@ description = "An ASGI Middleware to sign payload using JWT"
 requires-python = ">=3.10"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE.md"]
+license-files = ["LICENSE"]
 
 authors = [{ name = "Irfanuddin Shafi Ahmed", email = "irfanudeen08@gmail.com" }]
 
