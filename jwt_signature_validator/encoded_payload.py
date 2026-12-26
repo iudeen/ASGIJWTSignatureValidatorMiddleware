@@ -49,7 +49,7 @@ class EncodedPayloadSignatureMiddleware:
             if not self.path.is_file():
                 raise FileExistsError
             with open(self.path) as secret_path_file:
-                self.jwt_secret = secret_path_file.read()
+                self.jwt_secret = secret_path_file.read().rstrip("\r\n")
         else:
             self.jwt_secret = jwt_secret
         self.jwt_algorithms = jwt_algorithms
