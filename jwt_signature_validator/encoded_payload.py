@@ -2,6 +2,9 @@
 
 import logging
 import pathlib
+import posixpath
+import re
+from collections.abc import Sequence
 from os import PathLike
 from typing import Union
 
@@ -31,6 +34,18 @@ from jwt_signature_validator.exceptions import HTTPException
 from jwt_signature_validator.types import Receive, Scope, Send
 
 ENFORCE_DOMAIN_WILDCARD = "Domain wildcard patterns must be like '*.example.com'."
+ENFORCE_PATH_PREFIX = "Excluded path patterns must start with '/'."
+ENFORCE_PATH_WILDCARD = "Excluded path wildcard patterns must end with '/*' (e.g. '/public/*')."
+
+
+def _normalize_path(path: str) -> str:
+    if not path:
+        return ""
+    collapsed = re.sub(r"/+", "/", path)
+    normalized = posixpath.normpath(collapsed)
+    if collapsed.endswith("/") and not normalized.endswith("/"):
+        normalized += "/"
+    return normalized
 
 
 class EncodedPayloadSignatureMiddleware:
@@ -41,6 +56,7 @@ class EncodedPayloadSignatureMiddleware:
         protect_hosts: list = None,
         jwt_secret: str | None = None,
         secret_path: Union[str, None, "PathLike[str]"] = None,
+        exclude_paths: Sequence[str | re.Pattern[str]] | None = None,
     ):
         self.app = app
         self.protect_hosts = protect_hosts
@@ -64,6 +80,29 @@ class EncodedPayloadSignatureMiddleware:
                 if not _pattern.startswith("*."):
                     raise AssertionError(ENFORCE_DOMAIN_WILDCARD)
 
+        self.exclude_paths: tuple[str | re.Pattern[str], ...] = tuple(exclude_paths or ())
+        for _path in self.exclude_paths:
+            if isinstance(_path, str):
+                if not _path.startswith("/"):
+                    raise AssertionError(ENFORCE_PATH_PREFIX)
+                if "*" in _path and not (_path.endswith("/*") and "*" not in _path[:-1]):
+                    raise AssertionError(ENFORCE_PATH_WILDCARD)
+
+    def _is_excluded_path(self, path: str) -> bool:
+        if not self.exclude_paths:
+            return False
+        normalized = _normalize_path(path)
+        for pattern in self.exclude_paths:
+            if isinstance(pattern, re.Pattern):
+                if pattern.match(normalized):
+                    return True
+            elif pattern.endswith("/*"):
+                if normalized.startswith(pattern[:-1]):
+                    return True
+            elif normalized == pattern:
+                return True
+        return False
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             """
@@ -71,6 +110,9 @@ class EncodedPayloadSignatureMiddleware:
             Ignore other ASGI compatible scopes (lifespan and websockets) here.
             """
 
+            return await self.app(scope, receive, send)
+
+        if self._is_excluded_path(scope.get("path", "")):
             return await self.app(scope, receive, send)
 
         async def decode_jwt(signature):

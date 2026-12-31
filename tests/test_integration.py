@@ -1,5 +1,6 @@
 """End-to-end tests: the middleware installed in a FastAPI app, as shown in the README."""
 
+import re
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -12,6 +13,7 @@ from fastapi import FastAPI
 from pydantic import BaseModel
 
 from jwt_signature_validator import EncodedPayloadSignatureMiddleware
+from jwt_signature_validator.exceptions import HTTPException
 from tests.utils import encode_payload
 
 SECRET = "hello" * 100
@@ -30,6 +32,30 @@ def create_client(base_url: str = "http://testserver", **options: Any) -> httpx.
     @app.api_route("/", methods=["POST", "PUT", "DELETE"])
     async def check(req: Model) -> Model:
         return req
+
+    @app.post("/webhooks/stripe")
+    async def stripe_webhook(req: Model) -> Model:
+        return req
+
+    @app.post("/webhooks/stripe-extra")
+    async def stripe_webhook_extra(req: Model) -> Model:
+        return req
+
+    @app.post("/public/{item:path}")
+    async def public_endpoint(item: str, req: Model) -> dict[str, str]:
+        return {"item": item, "text": req.text}
+
+    @app.post("/public-admin")
+    async def public_admin(req: Model) -> Model:
+        return req
+
+    @app.post("/api/v2/open/ping")
+    async def open_ping(req: Model) -> Model:
+        return req
+
+    @app.post("/webhooks/plain")
+    async def plain_webhook() -> dict[str, str]:
+        return {"received": "ok"}
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -132,3 +158,111 @@ async def test_secret_loaded_from_file(tmp_path: Path) -> None:
         )
     assert valid.status_code == 200
     assert invalid.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_exclude_paths_exact_match() -> None:
+    async with create_client(exclude_paths=["/webhooks/stripe"]) as client:
+        excluded = await client.post("/webhooks/stripe", json={"text": "unsigned"})
+        sibling_unsigned = await client.post("/webhooks/stripe-extra", json={"text": "unsigned"})
+        sibling_signed = await client.post(
+            "/webhooks/stripe-extra",
+            content=encode_payload({"text": "signed"}, SECRET, "HS256"),
+            headers=JSON_HEADERS,
+        )
+        protected = await client.post("/", json={"text": "unsigned"})
+    assert excluded.status_code == 200
+    assert excluded.json() == {"text": "unsigned"}
+    assert sibling_unsigned.status_code == 403
+    assert sibling_signed.status_code == 200
+    assert sibling_signed.json() == {"text": "signed"}
+    assert protected.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_exclude_paths_wildcard_prefix() -> None:
+    async with create_client(exclude_paths=["/public/*"]) as client:
+        root_dir = await client.post("/public/", json={"text": "root"})
+        nested = await client.post("/public/v1/echo", json={"text": "hello"})
+        lookalike_unsigned = await client.post("/public-admin", json={"text": "hello"})
+        lookalike_signed = await client.post(
+            "/public-admin",
+            content=encode_payload({"text": "signed"}, SECRET, "HS256"),
+            headers=JSON_HEADERS,
+        )
+        protected = await client.post("/", json={"text": "hello"})
+    assert root_dir.status_code == 200
+    assert root_dir.json() == {"item": "", "text": "root"}
+    assert nested.status_code == 200
+    assert nested.json() == {"item": "v1/echo", "text": "hello"}
+    assert lookalike_unsigned.status_code == 403
+    assert lookalike_signed.status_code == 200
+    assert lookalike_signed.json() == {"text": "signed"}
+    assert protected.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_exclude_paths_regex_pattern() -> None:
+    async with create_client(exclude_paths=[re.compile(r"^/api/v\d+/open/.*$")]) as client:
+        matched = await client.post("/api/v2/open/ping", json={"text": "pong"})
+        protected = await client.post("/", json={"text": "pong"})
+    assert matched.status_code == 200
+    assert matched.json() == {"text": "pong"}
+    assert protected.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_exclude_paths_skips_content_type_check() -> None:
+    async with create_client(exclude_paths=["/webhooks/plain"]) as client:
+        r = await client.post("/webhooks/plain", content=b"raw-ping")
+    assert r.status_code == 200
+    assert r.json() == {"received": "ok"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_path", ["/public/../", ""])
+async def test_exclude_paths_prevents_path_traversal_and_empty_path_bypass(raw_path: str) -> None:
+    """A traversal path like /public/../ or an empty path must not match /public/*."""
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        await receive()
+
+    middleware = EncodedPayloadSignatureMiddleware(
+        app,
+        jwt_secret=SECRET,
+        jwt_algorithms=["HS256"],
+        exclude_paths=["/public/*"],
+    )
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b'{"text": "unsigned"}', "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": raw_path,
+        "headers": [(b"host", b"testserver"), (b"content-type", b"application/json")],
+    }
+
+    with pytest.raises(HTTPException) as exc_info:
+        await middleware(scope, receive, None)
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "invalid_pattern",
+    [
+        "webhooks/stripe",
+        "/public*",
+        "/public/*/items",
+        "/public/**",
+    ],
+)
+def test_exclude_paths_rejects_invalid_patterns(invalid_pattern: str) -> None:
+    with pytest.raises(AssertionError):
+        EncodedPayloadSignatureMiddleware(
+            object(),
+            jwt_secret=SECRET,
+            jwt_algorithms=["HS256"],
+            exclude_paths=[invalid_pattern],
+        )

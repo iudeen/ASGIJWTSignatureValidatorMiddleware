@@ -81,6 +81,7 @@ Use a long random secret, for example from `openssl rand -hex 32`.
 | `jwt_secret` | Key used to verify the signature. For algorithms such as `RS256`, this is the public key in PEM format. |
 | `secret_path` | Path to a file containing the key. Used instead of `jwt_secret` when both are set. |
 | `protect_hosts` | Hosts whose requests are verified, e.g. `["api.example.com", "*.example.com"]`. Defaults to `["*"]`, meaning all hosts. |
+| `exclude_paths` | Optional list of route paths to skip signature and `Content-Type` validation, e.g. `["/webhooks/stripe", "/public/*", re.compile(r"^/api/v\d+/open/.*$")]`. Exact paths, trailing `/*` prefix wildcards, and compiled `re.Pattern` objects are supported. |
 
 ## Example: a UI that can't tamper with the payload
 
